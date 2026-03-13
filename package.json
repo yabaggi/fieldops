@@ -1,0 +1,16 @@
+{
+  "name": "fieldops",
+  "version": "2.0.0",
+  "private": true,
+  "scripts": {
+    "dev":           "wrangler dev --env dev",
+    "deploy":        "wrangler deploy",
+    "db:create":     "wrangler d1 create fieldops-db",
+    "db:migrate":    "wrangler d1 execute fieldops-db --file=migrations/schema.sql",
+    "db:migrate:dev":"wrangler d1 execute fieldops-db-dev --env dev --file=migrations/schema.sql"
+  },
+  "devDependencies": {
+    "wrangler": "^3.0.0"
+  }
+}
+
