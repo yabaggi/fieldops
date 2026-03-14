@@ -82,17 +82,41 @@ async function router(request, env, url) {
     return json({ ok: true, role });
   }
 
-  // ── GET /api/settings?lang= ───────────────────────────────────────────────
+  // ── GET /api/settings?lang= ─────────────────────────────────────────────────
   if (res0 === "settings" && !id && method === "GET") {
     const lang = url.searchParams.get("lang") === "ar" ? "ar" : "en";
     const col  = lang === "ar" ? "value_ar" : "value_en";
     const rows = await DB.prepare(`SELECT key, ${col} AS v FROM settings`).all();
     const map  = {};
     for (const r of rows.results) {
-      // Don't expose PINs to frontend
       if (!r.key.startsWith("pin.")) map[r.key] = r.v;
     }
     return json(map);
+  }
+
+  // ── GET /api/settings/all  (admin: all rows with both languages + PINs) ────
+  if (res0 === "settings" && id === "all" && method === "GET") {
+    const rows = await DB.prepare(
+      "SELECT key, value_en, value_ar FROM settings ORDER BY key"
+    ).all();
+    return json(rows.results);
+  }
+
+  // ── PUT /api/settings/:key  (admin: update a single setting) ────────────────
+  if (res0 === "settings" && id && id !== "all" && method === "PUT") {
+    const b = await request.json();
+    // Validate PIN fields are not empty
+    if (id.startsWith("pin.") && (!b.value_en || b.value_en.trim().length < 4))
+      return err("PIN must be at least 4 characters");
+    const result = await DB.prepare(
+      "UPDATE settings SET value_en = ?, value_ar = ? WHERE key = ?"
+    ).bind(
+      String(b.value_en ?? "").trim(),
+      String(b.value_ar ?? "").trim(),
+      id
+    ).run();
+    if (result.meta.changes === 0) return err("Setting not found", 404);
+    return json({ ok: true });
   }
 
   // ── WORK ORDERS ───────────────────────────────────────────────────────────
@@ -241,20 +265,37 @@ async function router(request, env, url) {
       return json({ id: newId, url: `/api/photos/${newId}`, size_bytes: size }, 201);
     }
 
-    // GET /api/photos/:id  → stream image
-    if (id && method === "GET") {
-      const row = await DB.prepare("SELECT data, mime_type FROM photos WHERE id = ?").bind(id).first();
+    // GET /api/photos/:id/data  → return base64 as JSON data URI (used by frontend)
+    if (id && sub === "data" && method === "GET") {
+      const row = await DB.prepare("SELECT data FROM photos WHERE id = ?").bind(id).first();
       if (!row) return err("Not found", 404);
-      const binary = atob(row.data);
-      const bytes  = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-      return new Response(bytes.buffer, {
-        headers: {
-          "Content-Type": "image/jpeg",
-          "Cache-Control": "private, max-age=86400",
-          "Access-Control-Allow-Origin": "*",
-        },
-      });
+      const clean = row.data.replace(/\s/g, "");
+      return json({ data: `data:image/jpeg;base64,${clean}` });
+    }
+
+    // GET /api/photos/:id  → stream binary image
+    if (id && !sub && method === "GET") {
+      const row = await DB.prepare("SELECT data FROM photos WHERE id = ?").bind(id).first();
+      if (!row) return err("Not found", 404);
+      try {
+        const clean  = row.data.replace(/\s/g, "");
+        const bStr   = atob(clean);
+        const bytes  = Uint8Array.from(bStr, c => c.charCodeAt(0));
+        return new Response(bytes, {
+          headers: {
+            "Content-Type":  "image/jpeg",
+            "Cache-Control": "private, max-age=86400",
+            "Access-Control-Allow-Origin": "*",
+          },
+        });
+      } catch(e) {
+        // Fallback: send as data URI in an HTML page (never fails)
+        const clean = row.data.replace(/\s/g, "");
+        return new Response(
+          `<img src="data:image/jpeg;base64,${clean}" style="max-width:100%">`,
+          { headers: { "Content-Type": "text/html", "Access-Control-Allow-Origin": "*" } }
+        );
+      }
     }
 
     // DELETE /api/photos/:id
@@ -339,4 +380,3 @@ async function router(request, env, url) {
 
   return err("Not found", 404);
 }
-

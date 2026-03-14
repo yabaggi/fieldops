@@ -267,7 +267,8 @@ const S = {
   lang:     localStorage.getItem('fo_lang') || 'en',
   role:     sessionStorage.getItem('fo_role') || null,  // 'admin' | 'technician'
   strings:  {},
-  page:     'orders',       // orders | new-order | order-detail | admin-technicians
+  page:     'orders',       // orders | new-order | order-detail | admin-technicians | admin-settings
+  settingsRows: [],         // [{key, value_en, value_ar}] for admin settings page
   orders:   [],
   orderTotal: 0,
   currentOrder: null,
@@ -324,10 +325,23 @@ async function loadOrders() {
   S.loading = false; render();
 }
 
+// Photo data URI cache: photoId -> "data:image/jpeg;base64,..."
+const photoCache = {};
+
 async function loadOrder(id) {
   S.loading = true; render();
   try {
     S.currentOrder = await api.get(`work-orders/${id}`);
+    // Fetch base64 data URI for each photo and cache it
+    const photos = S.currentOrder.photos || [];
+    await Promise.all(photos.map(async p => {
+      if (photoCache[p.id]) return;
+      try {
+        const res  = await fetch(`/api/photos/${p.id}/data`);
+        const body = await res.json();
+        photoCache[p.id] = body.data;
+      } catch(e) { console.warn('photo load failed', p.id); }
+    }));
   } catch(e) { showToast(e.message, 'error'); }
   S.loading = false; render();
 }
@@ -336,13 +350,35 @@ async function loadTechnicians() {
   try { S.technicians = await api.get('technicians'); } catch(e) {}
 }
 
+async function loadSettingsRows() {
+  try { S.settingsRows = await api.get('settings/all'); } catch(e) {}
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // TOAST
 // ═══════════════════════════════════════════════════════════════════════════════
+let _toastTimer = null;
 function showToast(msg, type = 'info') {
-  S.toast = { msg, type };
-  render();
-  setTimeout(() => { S.toast = null; render(); }, 3000);
+  // Cancel any pending hide timer
+  if (_toastTimer) { clearTimeout(_toastTimer); _toastTimer = null; }
+
+  // Directly patch the toast element without a full re-render
+  let el = document.getElementById('fo-toast');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'fo-toast';
+    document.getElementById('app')?.appendChild(el);
+  }
+  el.className = `toast ${type}`;
+  el.textContent = msg;
+  el.style.display = 'block';
+  S.toast = { msg, type }; // keep state in sync
+
+  _toastTimer = setTimeout(() => {
+    if (el) el.style.display = 'none';
+    S.toast = null;
+    _toastTimer = null;
+  }, 3000);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -351,9 +387,10 @@ function showToast(msg, type = 'info') {
 async function goTo(page, data = null) {
   S.page = page;
   if (page === 'orders')              { await loadOrders(); }
-  if (page === 'order-detail' && data){ await loadOrder(data); }
-  if (page === 'new-order')           { await loadTechnicians(); render(); }
-  if (page === 'admin-technicians')   { await loadTechnicians(); render(); }
+  if (page === 'order-detail' && data){ await loadTechnicians(); await loadOrder(data); }
+  if (page === 'new-order')           { await loadTechnicians(); render(); return; }
+  if (page === 'admin-technicians')   { await loadTechnicians(); render(); return; }
+  if (page === 'admin-settings')      { await loadSettingsRows(); render(); return; }
   render();
 }
 
@@ -464,7 +501,10 @@ function priorityLabel(p) {
 
 function relativeTime(ts) {
   if (!ts) return '';
-  const diff = Date.now() - new Date(ts).getTime();
+  // D1 stores datetime('now') as UTC without Z suffix — append Z so JS parses correctly
+  const utc  = ts.endsWith('Z') ? ts : ts + 'Z';
+  const diff = Date.now() - new Date(utc).getTime();
+  if (diff < 0) return isAr() ? 'الآن' : 'just now';  // clock skew guard
   const m = Math.floor(diff/60000), h = Math.floor(diff/3600000), d = Math.floor(diff/86400000);
   if (d > 0) return isAr() ? `منذ ${d} يوم` : `${d}d ago`;
   if (h > 0) return isAr() ? `منذ ${h} ساعة` : `${h}h ago`;
@@ -526,8 +566,10 @@ async function doLogin() {
   try {
     await api.post('auth', { role, pin });
     S.role = role;
+    S.page = 'orders';
     window._loginErr = false;
     sessionStorage.setItem('fo_role', role);
+    render(); // render immediately so nav shows correct role before data loads
     await loadOrders();
   } catch(e) {
     window._loginErr = true;
@@ -576,7 +618,6 @@ function renderOrders() {
       </div>
       <div style="display:flex;gap:8px;align-items:center">
         <button class="lang-toggle" onclick="toggleLang()">${isAr()?'🇬🇧 EN':'🇸🇦 عر'}</button>
-        ${S.role==='admin' ? `<button class="btn btn-sm btn-outline" onclick="goTo('admin-technicians')">👷</button>` : ''}
       </div>
     </div>
     <div class="page">
@@ -600,6 +641,8 @@ function renderOrders() {
       <button class="nav-btn" onclick="goTo('new-order')">
         ${svgPlus()} ${t('nav.new')}
       </button>
+      ${S.role==='admin' ? `<button class="nav-btn" onclick="goTo('admin-technicians')">${svgTech()} ${isAr()?'الفنيون':'Techs'}</button>` : ''}
+      ${S.role==='admin' ? `<button class="nav-btn" onclick="goTo('admin-settings')">${svgSettings()} ${isAr()?'الإعدادات':'Settings'}</button>` : ''}
       <button class="nav-btn" onclick="doLogout()">
         ${svgLogout()} ${t('nav.logout')}
       </button>
@@ -693,6 +736,8 @@ function renderNewOrder() {
     <nav class="bottom-nav">
       <button class="nav-btn" onclick="goTo('orders')">${svgList()} ${t('nav.orders')}</button>
       <button class="nav-btn active" onclick="goTo('new-order')">${svgPlus()} ${t('nav.new')}</button>
+      ${S.role==='admin' ? `<button class="nav-btn ${S.page==='admin-technicians'?'active':''}" onclick="goTo('admin-technicians')">${svgTech()} ${isAr()?'الفنيون':'Techs'}</button>` : ''}
+      ${S.role==='admin' ? `<button class="nav-btn ${S.page==='admin-settings'?'active':''}" onclick="goTo('admin-settings')">${svgSettings()} ${isAr()?'الإعدادات':'Settings'}</button>` : ''}
       <button class="nav-btn" onclick="doLogout()">${svgLogout()} ${t('nav.logout')}</button>
     </nav>
   </div>`;
@@ -735,10 +780,11 @@ function renderOrderDetail() {
 
   const isRecording = mediaRecorder && mediaRecorder.state === 'recording';
 
-  const photos = (wo.photos || []).map(p => `
-    <img class="photo-thumb" src="/api/photos/${p.id}" loading="lazy"
-         onclick="showPhotoModal('${p.id}')" alt="${p.caption||''}">
-  `).join('');
+  const photos = (wo.photos || []).map(p => {
+    const src = photoCache[p.id] || '';
+    if (!src) return `<div class="photo-thumb" style="background:var(--border);display:flex;align-items:center;justify-content:center;color:var(--muted);font-size:10px">...</div>`;
+    return `<img class="photo-thumb" src="${src}" onclick="showPhotoModal('${p.id}')" alt="${p.caption||''}">`;
+  }).join('');
 
   const voices = (wo.voices || []).map(v => `
     <div class="voice-item">
@@ -869,6 +915,8 @@ function renderOrderDetail() {
     <nav class="bottom-nav">
       <button class="nav-btn" onclick="goTo('orders')">${svgList()} ${t('nav.orders')}</button>
       <button class="nav-btn" onclick="goTo('new-order')">${svgPlus()} ${t('nav.new')}</button>
+      ${S.role==='admin' ? `<button class="nav-btn ${S.page==='admin-technicians'?'active':''}" onclick="goTo('admin-technicians')">${svgTech()} ${isAr()?'الفنيون':'Techs'}</button>` : ''}
+      ${S.role==='admin' ? `<button class="nav-btn ${S.page==='admin-settings'?'active':''}" onclick="goTo('admin-settings')">${svgSettings()} ${isAr()?'الإعدادات':'Settings'}</button>` : ''}
       <button class="nav-btn" onclick="doLogout()">${svgLogout()} ${t('nav.logout')}</button>
     </nav>
   </div>`;
@@ -900,9 +948,155 @@ function renderAdminTechnicians() {
     <nav class="bottom-nav">
       <button class="nav-btn" onclick="goTo('orders')">${svgList()} ${t('nav.orders')}</button>
       <button class="nav-btn" onclick="goTo('new-order')">${svgPlus()} ${t('nav.new')}</button>
+      ${S.role==='admin' ? `<button class="nav-btn ${S.page==='admin-technicians'?'active':''}" onclick="goTo('admin-technicians')">${svgTech()} ${isAr()?'الفنيون':'Techs'}</button>` : ''}
+      ${S.role==='admin' ? `<button class="nav-btn ${S.page==='admin-settings'?'active':''}" onclick="goTo('admin-settings')">${svgSettings()} ${isAr()?'الإعدادات':'Settings'}</button>` : ''}
       <button class="nav-btn" onclick="doLogout()">${svgLogout()} ${t('nav.logout')}</button>
     </nav>
   </div>`;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// ADMIN SETTINGS PAGE
+// ═══════════════════════════════════════════════════════════════════════════════
+
+// Group keys by prefix for organised display
+const SETTINGS_GROUPS = {
+  'PIN / Auth':    ['pin.admin', 'pin.technician'],
+  'App':           ['app.name', 'app.tagline'],
+  'Status Labels': ['status.pending','status.in_progress','status.completed','status.cancelled'],
+  'Priority':      ['priority.low','priority.medium','priority.high','priority.urgent'],
+  'Navigation':    ['nav.orders','nav.new','nav.logout'],
+  'Order Fields':  ['order.client','order.phone','order.type','order.address','order.notes',
+                    'order.priority','order.status','order.technician','order.photos','order.voice'],
+  'Buttons':       ['btn.save','btn.cancel','btn.delete','btn.photo','btn.voice',
+                    'btn.location','btn.contact','btn.assign','btn.update_status'],
+  'Messages':      ['msg.no_orders','msg.saved','msg.error','msg.photo_too_large',
+                    'msg.location_fetching','msg.recording','msg.unassigned'],
+  'Admin':         ['admin.technicians','admin.add_tech'],
+  'Technician':    ['tech.name','tech.phone','tech.speciality'],
+  'Login':         ['login.title','login.admin','login.technician','login.btn','login.wrong'],
+};
+
+function renderAdminSettings() {
+  const rows  = S.settingsRows;
+  const byKey = {};
+  rows.forEach(r => byKey[r.key] = r);
+
+  // Build grouped sections
+  const sections = Object.entries(SETTINGS_GROUPS).map(([group, keys]) => {
+    const visibleKeys = keys.filter(k => byKey[k]);
+    if (!visibleKeys.length) return '';
+    const rowsHtml = visibleKeys.map(key => {
+      const r   = byKey[key];
+      const isPIN = key.startsWith('pin.');
+      return `
+      <div style="border-bottom:1px solid var(--border);padding:12px 0" id="srow-${key}">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <code style="font-size:11px;color:var(--accent)">${key}</code>
+          <button class="btn btn-sm btn-outline" onclick="editSettingRow('${key}')"
+            style="padding:4px 10px;font-size:11px">${isAr()?'تعديل':'Edit'}</button>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <div>
+            <div style="font-size:10px;color:var(--muted);margin-bottom:3px">EN</div>
+            <div style="font-size:13px;color:var(--text);word-break:break-all">
+              ${isPIN ? '••••' : (r.value_en || '<span style="color:var(--muted)">—</span>')}
+            </div>
+          </div>
+          <div>
+            <div style="font-size:10px;color:var(--muted);margin-bottom:3px">AR</div>
+            <div style="font-size:13px;color:var(--text);word-break:break-all;direction:rtl;text-align:right">
+              ${isPIN ? '••••' : (r.value_ar || '<span style="color:var(--muted)">—</span>')}
+            </div>
+          </div>
+        </div>
+      </div>`;
+    }).join('');
+
+    return `
+    <div class="card" style="padding:16px;margin-bottom:12px">
+      <div style="font-size:10px;font-weight:700;color:var(--muted);letter-spacing:1px;margin-bottom:4px">
+        ${group.toUpperCase()}
+      </div>
+      ${rowsHtml}
+    </div>`;
+  }).join('');
+
+  const ungrouped = rows.filter(r =>
+    !Object.values(SETTINGS_GROUPS).flat().includes(r.key)
+  );
+  const ungroupedHtml = ungrouped.length ? `
+    <div class="card" style="padding:16px;margin-bottom:12px">
+      <div style="font-size:10px;font-weight:700;color:var(--muted);letter-spacing:1px;margin-bottom:4px">OTHER</div>
+      ${ungrouped.map(r => `
+      <div style="border-bottom:1px solid var(--border);padding:12px 0">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+          <code style="font-size:11px;color:var(--accent)">${r.key}</code>
+          <button class="btn btn-sm btn-outline" onclick="editSettingRow('${r.key}')"
+            style="padding:4px 10px;font-size:11px">${isAr()?'تعديل':'Edit'}</button>
+        </div>
+        <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px">
+          <div><div style="font-size:10px;color:var(--muted);margin-bottom:3px">EN</div>
+            <div style="font-size:13px">${r.value_en}</div></div>
+          <div><div style="font-size:10px;color:var(--muted);margin-bottom:3px">AR</div>
+            <div style="font-size:13px;direction:rtl;text-align:right">${r.value_ar}</div></div>
+        </div>
+      </div>`).join('')}
+    </div>` : '';
+
+  return `
+  <div dir="${dir()}">
+    <div class="header">
+      <button class="btn-ghost btn-sm btn" onclick="goTo('orders')" style="width:auto;padding:6px 12px">← ${isAr()?'رجوع':'Back'}</button>
+      <div class="header-title">${isAr()?'الإعدادات':'Settings'}</div>
+      <div style="width:60px"></div>
+    </div>
+    <div class="page">
+      ${S.loading ? `<div style="display:flex;justify-content:center;padding:40px"><div class="spinner"></div></div>`
+        : rows.length ? (sections + ungroupedHtml)
+        : `<div class="empty"><div class="empty-icon">⚙️</div><div>${isAr()?'لا توجد إعدادات':'No settings found'}</div></div>`}
+    </div>
+    <nav class="bottom-nav">
+      <button class="nav-btn" onclick="goTo('orders')">${svgList()} ${t('nav.orders')}</button>
+      <button class="nav-btn" onclick="goTo('new-order')">${svgPlus()} ${t('nav.new')}</button>
+      ${S.role==='admin' ? `<button class="nav-btn" onclick="goTo('admin-technicians')">${svgTech()} ${isAr()?'الفنيون':'Techs'}</button>` : ''}
+      ${S.role==='admin' ? `<button class="nav-btn active" onclick="goTo('admin-settings')">${svgSettings()} ${isAr()?'الإعدادات':'Settings'}</button>` : ''}
+      <button class="nav-btn" onclick="doLogout()">${svgLogout()} ${t('nav.logout')}</button>
+    </nav>
+  </div>`;
+}
+
+function editSettingRow(key) {
+  const row = S.settingsRows.find(r => r.key === key);
+  if (!row) return;
+  S.modal = { type: 'edit-setting', row };
+  render();
+}
+
+async function saveSettingRow() {
+  const key = S.modal?.row?.key;
+  if (!key) return;
+  const valEn = document.getElementById('es-en')?.value ?? '';
+  const valAr = document.getElementById('es-ar')?.value ?? '';
+  if (!valEn.trim() && !key.startsWith('pin.')) {
+    showToast(isAr()?'القيمة الإنجليزية مطلوبة':'English value required', 'error');
+    return;
+  }
+  if (key.startsWith('pin.') && valEn.trim().length < 4) {
+    showToast(isAr()?'الرقم السري يجب أن يكون 4 أحرف على الأقل':'PIN must be at least 4 characters', 'error');
+    return;
+  }
+  try {
+    await api.call('PUT', `settings/${encodeURIComponent(key)}`, { value_en: valEn, value_ar: valAr });
+    // Update local cache
+    const idx = S.settingsRows.findIndex(r => r.key === key);
+    if (idx !== -1) { S.settingsRows[idx].value_en = valEn; S.settingsRows[idx].value_ar = valAr; }
+    // Also refresh global strings so UI updates immediately
+    await loadStrings();
+    S.modal = null;
+    showToast(t('msg.saved'), 'success');
+    render();
+  } catch(e) { showToast(e.message, 'error'); }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -915,12 +1109,14 @@ async function uploadPhoto(event, woId) {
   showToast(isAr()?'جارٍ الضغط...':'Compressing...', 'info');
   try {
     const { base64, width, height } = await compressPhoto(file);
-    await api.post('photos', {
+    const res = await api.post('photos', {
       work_order_id: woId,
       data:  base64,
       width, height,
       tag: 'general',
     });
+    // Cache the data URI immediately so it renders without a round-trip
+    if (res.id) photoCache[res.id] = base64;
     showToast(isAr()?'تم رفع الصورة ✓':'Photo uploaded ✓', 'success');
     await loadOrder(woId); render();
   } catch(e) { showToast(e.message, 'error'); }
@@ -1080,10 +1276,43 @@ function renderModal() {
     <div class="modal-overlay" onclick="if(event.target===this)closeModal()">
       <div class="modal" style="padding:12px;border-radius:16px 16px 0 0">
         <div class="modal-handle"></div>
-        <img src="/api/photos/${m.id}" style="width:100%;border-radius:12px;max-height:70vh;object-fit:contain">
+        <img src="${photoCache[m.id] || ''}" style="width:100%;border-radius:12px;max-height:70vh;object-fit:contain">
         <button class="btn btn-danger" style="margin-top:12px" onclick="deletePhoto('${m.id}')">🗑️ ${t('btn.delete')}</button>
       </div>
     </div>`;
+
+  if (m.type === 'edit-setting') {
+    const r     = m.row;
+    const isPIN = r.key.startsWith('pin.');
+    return `
+    <div class="modal-overlay" onclick="if(event.target===this)closeModal()" dir="${dir()}">
+      <div class="modal">
+        <div class="modal-handle"></div>
+        <div class="modal-title">${isAr()?'تعديل الإعداد':'Edit Setting'}</div>
+        <div style="margin-bottom:14px">
+          <code style="font-size:12px;color:var(--accent);background:var(--accent-dim);padding:4px 10px;border-radius:6px">${r.key}</code>
+        </div>
+        <div class="field">
+          <label class="label">${isAr()?'القيمة الإنجليزية':'English Value'} ${isPIN?'(PIN)':''}</label>
+          <input id="es-en" class="input" type="${isPIN?'password':'text'}"
+            value="${isPIN?'':r.value_en}" placeholder="${isPIN?'New PIN':'English text'}">
+        </div>
+        <div class="field">
+          <label class="label">${isAr()?'القيمة العربية':'Arabic Value'} ${isPIN?'(PIN)':''}</label>
+          <input id="es-ar" class="input" type="${isPIN?'password':'text'}" dir="rtl"
+            value="${isPIN?'':r.value_ar}" placeholder="${isPIN?'New PIN':'النص العربي'}">
+        </div>
+        ${isPIN ? `<div style="font-size:12px;color:var(--muted);margin-bottom:14px">
+          ${isAr()?'يُستخدم نفس الرقم لكلتا اللغتين. اتركه فارغاً للإبقاء على الرقم الحالي.':
+          'Same PIN is used for both languages. Leave blank to keep current PIN.'}
+        </div>` : ''}
+        <div style="display:flex;gap:8px">
+          <button class="btn btn-ghost" onclick="closeModal()">${t('btn.cancel')}</button>
+          <button class="btn btn-primary" onclick="saveSettingRow()">${t('btn.save')}</button>
+        </div>
+      </div>
+    </div>`;
+  }
 
   if (m.type === 'add-tech') return `
     <div class="modal-overlay" onclick="if(event.target===this)closeModal()" dir="${dir()}">
@@ -1120,6 +1349,7 @@ async function deletePhoto(photoId) {
   const woId = S.currentOrder?.id;
   try {
     await api.delete(`photos/${photoId}`);
+    delete photoCache[photoId];
     S.modal = null;
     if (woId) { await loadOrder(woId); }
     showToast(isAr()?'تم الحذف':'Deleted', 'success');
@@ -1133,6 +1363,8 @@ async function deletePhoto(photoId) {
 const svgList    = () => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>`;
 const svgPlus    = () => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="8" y1="12" x2="16" y2="12"/></svg>`;
 const svgLogout  = () => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>`;
+const svgTech     = () => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>`;
+const svgSettings = () => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`;
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // MAIN RENDER
@@ -1150,13 +1382,20 @@ function render() {
       case 'new-order':           content = renderNewOrder(); break;
       case 'order-detail':        content = renderOrderDetail(); break;
       case 'admin-technicians':   content = renderAdminTechnicians(); break;
+      case 'admin-settings':      content = renderAdminSettings(); break;
       default:                    content = renderOrders();
     }
   }
 
-  app.innerHTML = content + renderModal() + (S.toast
-    ? `<div class="toast ${S.toast.type}">${S.toast.msg}</div>`
-    : '');
+  app.innerHTML = content + renderModal();
+  // Re-attach toast if one is active (don't create via innerHTML to avoid timer reset)
+  if (S.toast) {
+    let el = document.createElement('div');
+    el.id = 'fo-toast';
+    el.className = `toast ${S.toast.type}`;
+    el.textContent = S.toast.msg;
+    app.appendChild(el);
+  }
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -1173,4 +1412,3 @@ function render() {
 </script>
 </body>
 </html>
-
